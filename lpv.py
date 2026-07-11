@@ -515,6 +515,50 @@ class CursorCoordinator:
                         pass
                     self.created_lock = False
 
+    def resolve_anchor(self):
+        import termios, tty
+        try:
+            old = termios.tcgetattr(self.tty_fd)
+        except Exception:
+            return None
+        try:
+            tty.setraw(self.tty_fd)
+            os.write(self.tty_fd, b'\033[6n')
+            data = b''
+            while b'R' not in data and len(data) < 32:
+                ch = os.read(self.tty_fd, 1)
+                if not ch:
+                    break
+                data += ch
+        except Exception:
+            data = b''
+        finally:
+            try:
+                termios.tcsetattr(self.tty_fd, termios.TCSANOW, old)
+            except Exception:
+                pass
+        self.anchor = self._parse_cpr(data)
+        return self.anchor
+
+    def render_at(self, text: str) -> None:
+        if self.anchor is None:
+            return
+        y = self.anchor + self.offset
+        seq = f"\033[s\033[{y};1H{text}\033[u"
+        try:
+            if self.lock_fd is not None:
+                fcntl.flock(self.lock_fd, fcntl.LOCK_EX)
+            sys.stderr.write(seq)
+            sys.stderr.flush()
+        except Exception:
+            pass
+        finally:
+            if self.lock_fd is not None:
+                try:
+                    fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
+                except Exception:
+                    pass
+
 
 def count_lines_in_file(filepath: str) -> Optional[int]:
     """Count total lines in a file efficiently."""

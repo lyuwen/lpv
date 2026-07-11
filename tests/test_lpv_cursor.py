@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for lpv cursor mode (multi-viewer coordination)."""
 
+import io
 import os
 import sys
 from pathlib import Path
@@ -85,3 +86,25 @@ class TestCursorAttach:
         dbuf = lpv._ShmidDsDarwin()
         dbuf.shm_nattch = 2
         assert lpv.CursorCoordinator._read_nattch(dbuf) == 2
+
+
+class TestRenderAt:
+    def test_render_at_writes_positioned_escape(self):
+        c = lpv.CursorCoordinator(tty_fd=2)
+        c.anchor = 10
+        c.offset = 1
+        c.lock_fd = None  # render_at must tolerate no lock
+        buf = io.StringIO()
+        with patch('sys.stderr', buf):
+            c.render_at("hello")
+        out = buf.getvalue()
+        assert "\033[11;1H" in out   # anchor(10)+offset(1)
+        assert "hello" in out
+
+    def test_render_at_no_anchor_is_noop(self):
+        c = lpv.CursorCoordinator(tty_fd=2)
+        c.anchor = None
+        buf = io.StringIO()
+        with patch('sys.stderr', buf):
+            c.render_at("hello")
+        assert buf.getvalue() == ""
