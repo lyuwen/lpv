@@ -3,9 +3,15 @@
 
 import io
 import os
+import pty
+import select
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 import lpv
@@ -151,3 +157,82 @@ class TestCursorFlag:
         r = subprocess.run([sys.executable, LPV, "-h"],
                            capture_output=True, text=True)
         assert "--cursor" in r.stdout
+
+
+class TestPtyIntegration:
+    def _run_under_pty(self, argv, feed):
+        try:
+            pid, fd = pty.fork()
+        except (OSError, AttributeError) as e:
+            pytest.skip(f"pty.fork unavailable: {e}")
+        if pid == 0:
+            # Child: exec the real lpv process on the pty slave, so its
+            # sys.stderr.isatty() is True and cursor mode actually engages.
+            os.execvp(sys.executable, [sys.executable] + argv)
+            os._exit(127)  # pragma: no cover - only if execvp fails
+        # Parent: play the terminal on the master fd.
+        captured = b''
+        try:
+            os.write(fd, feed)
+        except OSError:
+            pass
+        responded = False  # answer the \033[6n (DSR) query exactly once
+        # Bounded read loop: decrements on every idle poll so it can never
+        # hang CI. 200 * 0.05s = 10s hard ceiling, but we break out much
+        # sooner once the CUP sequence is seen.
+        deadline_reads = 200
+        while deadline_reads > 0:
+            deadline_reads -= 1
+            r, _, _ = select.select([fd], [], [], 0.05)
+            if not r:
+                continue
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            captured += chunk
+            # Under a bare pty nothing answers the child's cursor-position
+            # request, so resolve_anchor() would time out and cursor mode
+            # would fall back to plain mode (no CUP). Play the terminal:
+            # reply to the Device Status Report with a fake CPR so the
+            # child's resolve_anchor() succeeds and cursor mode engages.
+            if not responded and b'\033[6n' in captured:
+                try:
+                    os.write(fd, b'\033[5;1R')
+                except OSError:
+                    pass
+                responded = True
+            # lpv reads its stdin until EOF; under a pty the slave never sees
+            # EOF from our one-shot feed, so the child would run forever. Once
+            # we've observed the CUP sequence we've proven what we needed, so
+            # stop reading and tear the child down below.
+            if b';1H' in captured:
+                break
+        # Reliable teardown: terminate the child (it may still be blocked
+        # reading stdin) and reap it without ever blocking indefinitely.
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                break
+            for _ in range(20):  # up to ~1s per signal
+                wpid, _ = os.waitpid(pid, os.WNOHANG)
+                if wpid == pid:
+                    return captured
+                time.sleep(0.05)
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+        return captured
+
+    def test_single_cursor_instance_emits_cup(self):
+        # One lpv -c under a pty should emit a CUP (\033[<n>;1H) sequence.
+        out = self._run_under_pty([LPV, "-c", "-N", "x"], b"a\nb\nc\n")
+        assert b";1H" in out
