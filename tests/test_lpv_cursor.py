@@ -4,6 +4,7 @@
 import io
 import os
 import pty
+import re
 import select
 import signal
 import subprocess
@@ -68,6 +69,16 @@ class TestCursorAttach:
     def test_detach_is_safe_when_not_attached(self):
         c = lpv.CursorCoordinator(tty_fd=2)
         c.detach()  # must not raise
+
+    def test_detach_restores_cursor(self):
+        c = lpv.CursorCoordinator(tty_fd=2)
+        c.shm_addr = None
+        c.shmid = None
+        c.lock_fd = None
+        buf = io.StringIO()
+        with patch('sys.stderr', buf):
+            c.detach()
+        assert '\033[?25h' in buf.getvalue()
 
     def test_detach_removes_lockfile_when_created(self):
         import tempfile
@@ -143,6 +154,65 @@ class TestNameWidth:
         c = lpv.CursorCoordinator(tty_fd=2)
         c.shm_addr = None
         assert c.name_width(4) == 4
+
+
+class TestSharedAnchor:
+    def test_shared_anchor_noop_without_shm(self):
+        c = lpv.CursorCoordinator(tty_fd=2)
+        c.shm_addr = None
+        c._write_shared_anchor(10)      # must not raise
+        assert c._read_shared_anchor() is None
+
+    def test_shared_anchor_roundtrip_via_buffer(self):
+        # Back the shm region with a real ctypes buffer so from_address works.
+        import ctypes
+        backing = (ctypes.c_ubyte * 4096)()
+        c = lpv.CursorCoordinator(tty_fd=2)
+        c.shm_addr = ctypes.addressof(backing)
+        assert c._read_shared_anchor() is None  # unset -> 0 -> None
+        c._write_shared_anchor(7)
+        assert c._read_shared_anchor() == 7
+
+    def test_anchor_offset_clear_of_name_table(self):
+        # The shared anchor (4 bytes) must not overlap the name-slot table.
+        C = lpv.CursorCoordinator
+        name_end = C._LPV_REGION + C._MAX_SLOTS  # 2048 + 64 = 2112
+        assert C._ANCHOR_OFFSET >= name_end
+        assert C._ANCHOR_OFFSET + 4 <= 4096
+
+    def test_establish_anchor_offset0_queries_and_publishes(self):
+        import ctypes
+        backing = (ctypes.c_ubyte * 4096)()
+        c = lpv.CursorCoordinator(tty_fd=2)
+        c.shm_addr = ctypes.addressof(backing)
+        c.offset = 0
+        with patch.object(c, 'resolve_anchor', return_value=15) as ra:
+            assert c.establish_anchor() == 15
+            ra.assert_called_once()
+        assert c.anchor == 15
+        assert c._read_shared_anchor() == 15
+
+    def test_establish_anchor_offset_positive_reads_shared(self):
+        import ctypes
+        backing = (ctypes.c_ubyte * 4096)()
+        c = lpv.CursorCoordinator(tty_fd=2)
+        c.shm_addr = ctypes.addressof(backing)
+        c._write_shared_anchor(20)
+        c.offset = 1
+        with patch.object(c, 'resolve_anchor', return_value=99) as ra:
+            assert c.establish_anchor() == 20  # reads shared, not its own query
+            ra.assert_not_called()
+        assert c.anchor == 20
+
+    def test_establish_anchor_offset_positive_falls_back(self):
+        import ctypes
+        backing = (ctypes.c_ubyte * 4096)()
+        c = lpv.CursorCoordinator(tty_fd=2)
+        c.shm_addr = ctypes.addressof(backing)  # shared anchor unset (0)
+        c.offset = 2
+        with patch.object(c, 'resolve_anchor', return_value=42) as ra:
+            assert c.establish_anchor() == 42  # falls back to own query
+            ra.assert_called_once()
 
 
 class TestCursorFlag:
@@ -236,3 +306,91 @@ class TestPtyIntegration:
         # One lpv -c under a pty should emit a CUP (\033[<n>;1H) sequence.
         out = self._run_under_pty([LPV, "-c", "-N", "x"], b"a\nb\nc\n")
         assert b";1H" in out
+
+    def _run_pipeline_under_pty(self, pipeline, timeout=12.0):
+        """Run a shell pipeline under a single pty, answering every DSR."""
+        try:
+            pid, fd = pty.fork()
+        except (OSError, AttributeError) as e:
+            pytest.skip(f"pty.fork unavailable: {e}")
+        if pid == 0:
+            os.execvp('bash', ['bash', '-lc', pipeline])
+            os._exit(127)  # pragma: no cover
+        captured = b''
+        start = time.time()
+        cup_re = re.compile(rb'\033\[(\d+);1H')
+        while time.time() - start < timeout:
+            r, _, _ = select.select([fd], [], [], 0.05)
+            if not r:
+                # Reap if the pipeline finished on its own.
+                wpid, _ = os.waitpid(pid, os.WNOHANG)
+                if wpid == pid:
+                    pid = None
+                    break
+                continue
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            captured += chunk
+            # Answer EVERY DSR (\033[6n) we see; there may be two (one per lpv).
+            n_req = captured.count(b'\033[6n')
+            n_ans = getattr(self, '_dsr_answered', 0)
+            for _ in range(n_req - n_ans):
+                try:
+                    os.write(fd, b'\033[5;1R')
+                except OSError:
+                    pass
+            self._dsr_answered = n_req
+            # Stop once we've seen two distinct CUP rows.
+            rows = {int(m) for m in cup_re.findall(captured)}
+            if len(rows) >= 2:
+                break
+        self._dsr_answered = 0
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        if pid is not None:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.kill(pid, sig)
+                except ProcessLookupError:
+                    break
+                for _ in range(20):
+                    try:
+                        wpid, _ = os.waitpid(pid, os.WNOHANG)
+                    except ChildProcessError:
+                        wpid = pid
+                    if wpid == pid:
+                        break
+                    time.sleep(0.05)
+        return captured
+
+    def test_two_cursor_instances_get_distinct_rows(self):
+        # Two `lpv -c` sharing one pty must render on DISTINCT (adjacent) rows,
+        # proving the shared-anchor + offset stacking works end to end.
+        import tempfile
+        data = b"".join(b"line%d\n" % i for i in range(50))
+        with tempfile.NamedTemporaryFile('wb', suffix='.txt', delete=False) as tf:
+            tf.write(data)
+            datafile = tf.name
+        try:
+            pipeline = (
+                f"{sys.executable} {LPV} -c -N a {datafile} | "
+                f"{sys.executable} {LPV} -c -N b >/dev/null"
+            )
+            out = self._run_pipeline_under_pty(pipeline)
+        finally:
+            try:
+                os.remove(datafile)
+            except OSError:
+                pass
+        rows = sorted({int(m) for m in re.findall(rb'\033\[(\d+);1H', out)})
+        assert len(rows) >= 2, (
+            f"expected >=2 distinct CUP rows, got {rows} from {out!r}"
+        )
+        # Rows should be adjacent (shared_anchor + offset 0/1).
+        assert rows[1] - rows[0] == 1, f"rows not adjacent: {rows}"

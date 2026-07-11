@@ -35,6 +35,11 @@ class ProgressDisplay:
         self._display_name = self.name
         self.quiet = quiet
         self.coordinator = coordinator
+        # Cached shared name width (published once via the coordinator in
+        # show_initial()); avoids re-scanning/re-writing the shm name slot on
+        # every update() tick. Best-effort: a later instance widening the max
+        # after we cache won't retroactively re-pad this instance.
+        self._cached_name_width = None
         self.width = width or self._get_terminal_width()
         self.lines_processed = 0
         self.bytes_processed = 0
@@ -240,7 +245,11 @@ class ProgressDisplay:
         elapsed = current_time - self.start_time
 
         if self.coordinator is not None and self.name:
-            w = self.coordinator.name_width(len(self.name))
+            w = self._cached_name_width
+            if w is None:
+                # Not yet published (update() before show_initial()); publish now.
+                w = self.coordinator.name_width(len(self.name))
+                self._cached_name_width = w
             self._display_name = self.coordinator._pad_name(self.name, w)
         else:
             self._display_name = self.name
@@ -292,7 +301,10 @@ class ProgressDisplay:
         elapsed = 0.0
 
         if self.coordinator is not None and self.name:
+            # Publish this instance's name width to shm once; cache the shared
+            # max for all subsequent update() ticks.
             w = self.coordinator.name_width(len(self.name))
+            self._cached_name_width = w
             self._display_name = self.coordinator._pad_name(self.name, w)
         else:
             self._display_name = self.name
@@ -410,6 +422,10 @@ class CursorCoordinator:
 
     _LPV_REGION = 2048   # offset into segment for lpv's private slot table
     _MAX_SLOTS = 64
+    # Shared anchor row stored as a 4-byte little-endian int at a fixed offset
+    # clear of the name-slot table (2048..2111). The first attacher (offset 0)
+    # writes it under the setup flock; later attachers read it.
+    _ANCHOR_OFFSET = _LPV_REGION + 128   # 2176..2179, well within the 4096 seg
 
     def __init__(self, tty_fd: int):
         self.tty_fd = tty_fd
@@ -435,7 +451,7 @@ class CursorCoordinator:
         return max(0, nattch - 1)
 
     @classmethod
-    def _parse_cpr(cls, data: bytes):
+    def _parse_cpr(cls, data: bytes) -> Optional[int]:
         m = cls._CPR_RE.search(data)
         return int(m.group(1)) if m else None
 
@@ -454,6 +470,48 @@ class CursorCoordinator:
             return max(local_len, max(table))
         except Exception:
             return local_len
+
+    def _write_shared_anchor(self, row: int) -> None:
+        """Store the shared anchor row in shm for later attachers to read."""
+        if self.shm_addr is None:
+            return
+        try:
+            cell = ctypes.c_int32.from_address(self.shm_addr + self._ANCHOR_OFFSET)
+            cell.value = int(row)
+        except Exception:
+            pass
+
+    def _read_shared_anchor(self) -> Optional[int]:
+        """Read the shared anchor row from shm; None if unset/unavailable."""
+        if self.shm_addr is None:
+            return None
+        try:
+            cell = ctypes.c_int32.from_address(self.shm_addr + self._ANCHOR_OFFSET)
+            val = int(cell.value)
+            return val if val > 0 else None
+        except Exception:
+            return None
+
+    def establish_anchor(self) -> Optional[int]:
+        """Resolve the anchor row, sharing it across instances via shm.
+
+        Offset 0 (first attacher): query the terminal (\\033[6n) and publish
+        the result. Offset > 0: read the shared anchor written by the first
+        attacher; fall back to its own query only if the shared value is
+        missing (e.g. the first instance's query failed).
+        """
+        if self.offset == 0:
+            row = self.resolve_anchor()
+            if row is not None:
+                self._write_shared_anchor(row)
+                self.anchor = row
+            return self.anchor
+        shared = self._read_shared_anchor()
+        if shared is not None:
+            self.anchor = shared
+            return self.anchor
+        # Race/fallback: first instance hasn't published (or its query failed).
+        return self.resolve_anchor()
 
     @staticmethod
     def _set_prototypes(libc):
@@ -514,6 +572,16 @@ class CursorCoordinator:
                     return None
                 nattch = self._read_nattch(buf)
                 self.offset = self._offset_from_nattch(nattch)
+                # Establish the shared anchor while still holding the flock so
+                # that a later instance (which can only attach after this lock
+                # is released, since attach() is serialized by the same lock)
+                # will always observe a populated anchor. Only offset 0 does
+                # the \033[6n query + publish here; offset>0 reads afterward.
+                if self.offset == 0:
+                    row = self.resolve_anchor()
+                    if row is not None:
+                        self._write_shared_anchor(row)
+                        self.anchor = row
                 return self.offset
             finally:
                 fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
@@ -530,6 +598,14 @@ class CursorCoordinator:
             return 1
 
     def detach(self):
+        # Restore the terminal cursor first, independent of shm cleanup, so
+        # that this (atexit-registered, idempotent) path un-hides the cursor
+        # on KeyboardInterrupt / normal exit even if shm teardown fails.
+        try:
+            sys.stderr.write('\033[?25h')
+            sys.stderr.flush()
+        except Exception:
+            pass
         libc = _load_libc()
         if libc is not None:
             self._set_prototypes(libc)
@@ -559,7 +635,7 @@ class CursorCoordinator:
                         pass
                     self.created_lock = False
 
-    def resolve_anchor(self):
+    def resolve_anchor(self) -> Optional[int]:
         import termios, tty, select
         try:
             old = termios.tcgetattr(self.tty_fd)
@@ -724,17 +800,50 @@ Examples:
     coordinator = None
     if args.cursor and sys.stderr.isatty() and not args.quiet:
         cand = CursorCoordinator(sys.stderr.fileno())
-        if cand.attach() is not None and cand.resolve_anchor() is not None:
-            coordinator = cand
-            progress.coordinator = coordinator
-            import atexit
-            atexit.register(coordinator.detach)
+        # attach() establishes the shared anchor for offset 0 (under the setup
+        # flock). For offset>0, read the anchor the first instance published.
+        if cand.attach() is not None:
+            if cand.anchor is None and cand.offset > 0:
+                cand.establish_anchor()
+            if cand.anchor is not None:
+                coordinator = cand
+                progress.coordinator = coordinator
+                import atexit
+                atexit.register(coordinator.detach)
+            else:
+                # Could not establish an anchor -> fall back to plain mode.
+                cand.detach()
 
     # Show initial state before data arrives
     progress.show_initial()
 
     # Handle SIGPIPE gracefully
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+
+    # In cursor mode the terminal cursor is hidden; atexit does NOT run on
+    # SIG_DFL signal death, so install handlers that restore the cursor and
+    # release shm before dying. Only installed when a coordinator is active,
+    # so the plain path (including plain SIGPIPE = SIG_DFL) is unchanged.
+    if coordinator is not None:
+        def _cursor_signal_handler(signum, frame):
+            try:
+                sys.stderr.write(ProgressDisplay.SHOW_CURSOR)
+                sys.stderr.flush()
+            except Exception:
+                pass
+            try:
+                coordinator.detach()
+            except Exception:
+                pass
+            # Restore default disposition and re-raise so exit status/behavior
+            # matches the signal (does not hang).
+            try:
+                signal.signal(signum, signal.SIG_DFL)
+                os.kill(os.getpid(), signum)
+            except Exception:
+                os._exit(128 + signum)
+        signal.signal(signal.SIGTERM, _cursor_signal_handler)
+        signal.signal(signal.SIGPIPE, _cursor_signal_handler)
 
     try:
         if args.files:
