@@ -128,6 +128,17 @@ class TestResolveAnchor:
         assert c.anchor is None
 
 
+class TestNameWidth:
+    def test_pad_name_alignment(self):
+        assert lpv.CursorCoordinator._pad_name("in", 6) == "    in"
+        assert lpv.CursorCoordinator._pad_name("output", 6) == "output"
+
+    def test_name_width_without_shm_returns_local(self):
+        c = lpv.CursorCoordinator(tty_fd=2)
+        c.shm_addr = None
+        assert c.name_width(4) == 4
+
+
 class TestCursorFlag:
     def test_cursor_flag_accepted_and_passthrough(self):
         data = "a\nb\nc\n"

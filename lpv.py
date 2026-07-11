@@ -142,7 +142,7 @@ class ProgressDisplay:
         rate = self._calculate_rate(elapsed)
         byte_rate = self._calculate_byte_rate(elapsed)
 
-        prefix = f"{self.name}: " if self.name else ""
+        prefix = f"{self._display_name}: " if self._display_name else ""
 
         # Build status parts with fixed-width fields using overflow-safe helpers
         lines_str = self._format_number_fixed(self.lines_processed, self.max_lines_width)
@@ -191,7 +191,7 @@ class ProgressDisplay:
         """Render progress for stream mode (unknown size)."""
         rate = self._calculate_rate(elapsed)
         byte_rate = self._calculate_byte_rate(elapsed)
-        prefix = f"{self.name}: " if self.name else ""
+        prefix = f"{self._display_name}: " if self._display_name else ""
 
         # Build the status line with proper spacing and fixed-width fields using overflow-safe helpers
         lines_str = self._format_number_fixed(self.lines_processed, 10)
@@ -239,6 +239,12 @@ class ProgressDisplay:
         self.last_update = current_time
         elapsed = current_time - self.start_time
 
+        if self.coordinator is not None and self.name:
+            w = self.coordinator.name_width(len(self.name))
+            self._display_name = self.coordinator._pad_name(self.name, w)
+        else:
+            self._display_name = self.name
+
         if self.numeric:
             output = self._render_numeric(elapsed)
         elif self.total_lines:
@@ -284,6 +290,12 @@ class ProgressDisplay:
 
         # Show initial state with zero values
         elapsed = 0.0
+
+        if self.coordinator is not None and self.name:
+            w = self.coordinator.name_width(len(self.name))
+            self._display_name = self.coordinator._pad_name(self.name, w)
+        else:
+            self._display_name = self.name
 
         if self.numeric:
             output = self._render_numeric(elapsed)
@@ -396,6 +408,9 @@ class CursorCoordinator:
 
     _CPR_RE = re.compile(rb'\033\[(\d+);\d+R')
 
+    _LPV_REGION = 2048   # offset into segment for lpv's private slot table
+    _MAX_SLOTS = 64
+
     def __init__(self, tty_fd: int):
         self.tty_fd = tty_fd
         self.shmid = None
@@ -427,6 +442,18 @@ class CursorCoordinator:
     @staticmethod
     def _pad_name(name: str, width: int) -> str:
         return name.rjust(width)
+
+    def name_width(self, local_len: int) -> int:
+        if self.shm_addr is None:
+            return local_len
+        try:
+            idx = min(self.offset, self._MAX_SLOTS - 1)
+            table = (ctypes.c_ubyte * self._MAX_SLOTS).from_address(
+                self.shm_addr + self._LPV_REGION)
+            table[idx] = min(local_len, 255)
+            return max(local_len, max(table))
+        except Exception:
+            return local_len
 
     @staticmethod
     def _set_prototypes(libc):
