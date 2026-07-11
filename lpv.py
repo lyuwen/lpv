@@ -6,6 +6,7 @@ A pipe viewer that counts lines instead of bytes.
 
 import sys
 import os
+import re
 import argparse
 import time
 import signal
@@ -285,6 +286,45 @@ class ProgressDisplay:
         sys.stderr.write(f"\r{padded_output}")
         sys.stderr.flush()
         self.last_update = time.time()
+
+
+class CursorCoordinator:
+    """Coordinates multiple progress viewers on one tty via pv's SysV-IPC
+    row-slot protocol. Pure helpers here; syscall wiring in later methods."""
+
+    _CPR_RE = re.compile(rb'\033\[(\d+);\d+R')
+
+    def __init__(self, tty_fd: int):
+        self.tty_fd = tty_fd
+        self.shmid = None
+        self.shm_addr = None
+        self.offset = 0
+        self.anchor = None
+        self.lock_fd = None
+        self.lock_path = None
+        self.created_lock = False
+
+    @staticmethod
+    def _tmpdir() -> str:
+        return os.environ.get('TMPDIR') or os.environ.get('TMP') or '/tmp'
+
+    @staticmethod
+    def _lockfile_path(tmpdir: str, tty_basename: str, euid: int) -> str:
+        safe = tty_basename.replace('/', '_')
+        return f"{tmpdir}/pv-{safe}-{euid}.lock"
+
+    @staticmethod
+    def _offset_from_nattch(nattch: int) -> int:
+        return max(0, nattch - 1)
+
+    @classmethod
+    def _parse_cpr(cls, data: bytes):
+        m = cls._CPR_RE.search(data)
+        return int(m.group(1)) if m else None
+
+    @staticmethod
+    def _pad_name(name: str, width: int) -> str:
+        return name.rjust(width)
 
 
 def count_lines_in_file(filepath: str) -> Optional[int]:
