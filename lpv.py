@@ -411,6 +411,24 @@ class CursorCoordinator:
     def _pad_name(name: str, width: int) -> str:
         return name.rjust(width)
 
+    @staticmethod
+    def _set_prototypes(libc):
+        """Set complete ctypes prototypes for every libc call we make.
+
+        Called from both attach() and detach() (each reloads libc via
+        _load_libc()) so the two paths stay symmetric.
+        """
+        libc.shmat.restype = ctypes.c_void_p
+        libc.shmat.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+        libc.ftok.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        libc.ftok.restype = ctypes.c_int
+        libc.shmget.argtypes = [ctypes.c_int, ctypes.c_size_t, ctypes.c_int]
+        libc.shmget.restype = ctypes.c_int
+        libc.shmctl.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        libc.shmctl.restype = ctypes.c_int
+        libc.shmdt.argtypes = [ctypes.c_void_p]
+        libc.shmdt.restype = ctypes.c_int
+
     def attach(self):
         libc = _load_libc()
         if libc is None:
@@ -420,10 +438,7 @@ class CursorCoordinator:
         except OSError:
             return None
         try:
-            libc.shmat.restype = ctypes.c_void_p
-            libc.shmat.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
-            libc.ftok.argtypes = [ctypes.c_char_p, ctypes.c_int]
-            libc.shmget.argtypes = [ctypes.c_int, ctypes.c_size_t, ctypes.c_int]
+            self._set_prototypes(libc)
 
             euid = os.geteuid()
             tmpdir = self._tmpdir()
@@ -472,6 +487,8 @@ class CursorCoordinator:
 
     def detach(self):
         libc = _load_libc()
+        if libc is not None:
+            self._set_prototypes(libc)
         try:
             if self.shm_addr and libc is not None:
                 libc.shmdt(ctypes.c_void_p(self.shm_addr))
@@ -491,6 +508,12 @@ class CursorCoordinator:
                 except Exception:
                     pass
                 self.lock_fd = None
+                if self.created_lock and self.lock_path:
+                    try:
+                        os.remove(self.lock_path)
+                    except Exception:
+                        pass
+                    self.created_lock = False
 
 
 def count_lines_in_file(filepath: str) -> Optional[int]:

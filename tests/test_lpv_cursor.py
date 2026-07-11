@@ -59,6 +59,19 @@ class TestCursorAttach:
         c = lpv.CursorCoordinator(tty_fd=2)
         c.detach()  # must not raise
 
+    def test_detach_removes_lockfile_when_created(self):
+        import tempfile
+        fd, path = tempfile.mkstemp(prefix='lpv-test-lock-')
+        os.close(fd)
+        c = lpv.CursorCoordinator(tty_fd=2)
+        c.created_lock = True
+        c.lock_path = path
+        c.lock_fd = open(path, 'a+')
+        c.shmid = None
+        c.shm_addr = None
+        c.detach()
+        assert not os.path.exists(path)
+
     def test_shmid_ds_type_selects_by_platform(self):
         with patch.object(lpv.sys, 'platform', 'darwin'):
             assert lpv._shmid_ds_type() is lpv._ShmidDsDarwin
