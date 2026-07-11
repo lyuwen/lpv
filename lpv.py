@@ -295,6 +295,11 @@ IPC_STAT = 2
 IPC_RMID = 0
 _FTOK_PROJ = ord('p')
 
+# Per-read timeout (seconds) for the \033[6n cursor-position (CPR) query.
+# A silent terminal (some multiplexers, dumb/redirected ttys that still report
+# isatty) would otherwise block os.read forever; guard each read with this.
+_CPR_TIMEOUT = 0.25
+
 
 def _load_libc():
     """Return a ctypes handle to libc (glibc on Linux, libSystem on macOS)."""
@@ -516,7 +521,7 @@ class CursorCoordinator:
                     self.created_lock = False
 
     def resolve_anchor(self):
-        import termios, tty
+        import termios, tty, select
         try:
             old = termios.tcgetattr(self.tty_fd)
         except Exception:
@@ -525,7 +530,14 @@ class CursorCoordinator:
             tty.setraw(self.tty_fd)
             os.write(self.tty_fd, b'\033[6n')
             data = b''
+            # Total-time bound so repeated partial replies can't loop forever.
+            deadline = time.monotonic() + 4 * _CPR_TIMEOUT
             while b'R' not in data and len(data) < 32:
+                if time.monotonic() >= deadline:
+                    break
+                r, _, _ = select.select([self.tty_fd], [], [], _CPR_TIMEOUT)
+                if not r:
+                    break  # terminal did not reply in time -> give up
                 ch = os.read(self.tty_fd, 1)
                 if not ch:
                     break

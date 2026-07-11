@@ -108,3 +108,18 @@ class TestRenderAt:
         with patch('sys.stderr', buf):
             c.render_at("hello")
         assert buf.getvalue() == ""
+
+
+class TestResolveAnchor:
+    def test_resolve_anchor_times_out_without_reply(self):
+        # Silent terminal: select never reports data ready, so resolve_anchor
+        # must break out and return None instead of blocking on os.read.
+        c = lpv.CursorCoordinator(tty_fd=0)
+        with patch('termios.tcgetattr', return_value=None), \
+             patch('tty.setraw'), \
+             patch('termios.tcsetattr'), \
+             patch('select.select', return_value=([], [], [])), \
+             patch('os.write'):
+            result = c.resolve_anchor()
+        assert result is None
+        assert c.anchor is None
