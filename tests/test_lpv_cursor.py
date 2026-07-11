@@ -3,11 +3,14 @@
 
 import io
 import os
+import subprocess
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 import lpv
+
+LPV = str(Path(__file__).parent.parent / "lpv.py")
 
 
 class TestCursorHelpers:
@@ -123,3 +126,17 @@ class TestResolveAnchor:
             result = c.resolve_anchor()
         assert result is None
         assert c.anchor is None
+
+
+class TestCursorFlag:
+    def test_cursor_flag_accepted_and_passthrough(self):
+        data = "a\nb\nc\n"
+        r = subprocess.run([sys.executable, LPV, "-c"], input=data,
+                           capture_output=True, text=True)
+        assert r.returncode == 0
+        assert r.stdout == data  # stderr not a tty -> plain fallback
+
+    def test_cursor_help_lists_flag(self):
+        r = subprocess.run([sys.executable, LPV, "-h"],
+                           capture_output=True, text=True)
+        assert "--cursor" in r.stdout

@@ -26,12 +26,15 @@ class ProgressDisplay:
     SHOW_CURSOR = '\033[?25h'
 
     def __init__(self, total_lines: Optional[int], interval: float,
-                 numeric: bool, name: Optional[str], quiet: bool, width: Optional[int]):
+                 numeric: bool, name: Optional[str], quiet: bool, width: Optional[int],
+                 coordinator=None):
         self.total_lines = total_lines
         self.interval = interval
         self.numeric = numeric
         self.name = name
+        self._display_name = self.name
         self.quiet = quiet
+        self.coordinator = coordinator
         self.width = width or self._get_terminal_width()
         self.lines_processed = 0
         self.bytes_processed = 0
@@ -246,8 +249,11 @@ class ProgressDisplay:
         # Pad output to terminal width to maintain consistent size
         # This prevents display flickering from varying digit counts
         padded_output = output.ljust(self.width)
-        sys.stderr.write(f"\r{padded_output}")
-        sys.stderr.flush()
+        if self.coordinator is not None:
+            self.coordinator.render_at(padded_output)
+        else:
+            sys.stderr.write(f"\r{padded_output}")
+            sys.stderr.flush()
 
     def increment(self, byte_count: int = 0) -> None:
         """Increment line counter and add bytes."""
@@ -260,6 +266,9 @@ class ProgressDisplay:
             return
 
         self.update(force=True)
+        if self.coordinator is not None:
+            self.coordinator.detach()
+            self.coordinator = None
         # Show cursor again and move to new line
         sys.stderr.write(f"{self.SHOW_CURSOR}\n")
         sys.stderr.flush()
@@ -285,8 +294,11 @@ class ProgressDisplay:
 
         # Pad output to terminal width
         padded_output = output.ljust(self.width)
-        sys.stderr.write(f"\r{padded_output}")
-        sys.stderr.flush()
+        if self.coordinator is not None:
+            self.coordinator.render_at(padded_output)
+        else:
+            sys.stderr.write(f"\r{padded_output}")
+            sys.stderr.flush()
         self.last_update = time.time()
 
 
@@ -652,6 +664,9 @@ Examples:
                         help='No progress display')
     parser.add_argument('-w', '--width', type=int, metavar='WIDTH',
                         help='Terminal width override')
+    parser.add_argument('-c', '--cursor', action='store_true',
+                        help='Use cursor positioning so multiple viewers '
+                             '(incl. pv -c) stack on separate terminal rows')
     parser.add_argument('-V', '--version', action='version',
                         version=f'%(prog)s {__version__}')
 
@@ -678,6 +693,15 @@ Examples:
         quiet=args.quiet,
         width=args.width
     )
+
+    coordinator = None
+    if args.cursor and sys.stderr.isatty() and not args.quiet:
+        cand = CursorCoordinator(sys.stderr.fileno())
+        if cand.attach() is not None and cand.resolve_anchor() is not None:
+            coordinator = cand
+            progress.coordinator = coordinator
+            import atexit
+            atexit.register(coordinator.detach)
 
     # Show initial state before data arrives
     progress.show_initial()
