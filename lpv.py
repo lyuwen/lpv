@@ -10,6 +10,8 @@ import re
 import argparse
 import time
 import signal
+import ctypes
+import fcntl
 from typing import Optional, BinaryIO
 
 
@@ -288,6 +290,89 @@ class ProgressDisplay:
         self.last_update = time.time()
 
 
+IPC_CREAT = 0o1000
+IPC_STAT = 2
+IPC_RMID = 0
+_FTOK_PROJ = ord('p')
+
+
+def _load_libc():
+    """Return a ctypes handle to libc (glibc on Linux, libSystem on macOS)."""
+    try:
+        import ctypes.util
+        name = ctypes.util.find_library('c') or 'libc.so.6'
+        return ctypes.CDLL(name, use_errno=True)
+    except Exception:
+        return None
+
+
+class _IpcPermLinux(ctypes.Structure):
+    _fields_ = [
+        ("__key", ctypes.c_int),
+        ("uid", ctypes.c_uint),
+        ("gid", ctypes.c_uint),
+        ("cuid", ctypes.c_uint),
+        ("cgid", ctypes.c_uint),
+        ("mode", ctypes.c_ushort),
+        ("__pad1", ctypes.c_ushort),
+        ("__seq", ctypes.c_ushort),
+        ("__pad2", ctypes.c_ushort),
+        ("__glibc1", ctypes.c_ulong),
+        ("__glibc2", ctypes.c_ulong),
+    ]
+
+
+class _ShmidDsLinux(ctypes.Structure):
+    # Linux x86_64 glibc struct shmid_ds. shm_nattch is shmatt_t (unsigned long).
+    _fields_ = [
+        ("shm_perm", _IpcPermLinux),
+        ("shm_segsz", ctypes.c_size_t),
+        ("shm_atime", ctypes.c_long),
+        ("shm_dtime", ctypes.c_long),
+        ("shm_ctime", ctypes.c_long),
+        ("shm_cpid", ctypes.c_int),
+        ("shm_lpid", ctypes.c_int),
+        ("shm_nattch", ctypes.c_ulong),
+        ("__unused1", ctypes.c_ulong),
+        ("__unused2", ctypes.c_ulong),
+    ]
+
+
+class _IpcPermDarwin(ctypes.Structure):
+    # macOS <sys/ipc.h> struct ipc_perm (uid_t/gid_t are uint32, mode is mode_t=uint16)
+    _fields_ = [
+        ("uid", ctypes.c_uint),
+        ("gid", ctypes.c_uint),
+        ("cuid", ctypes.c_uint),
+        ("cgid", ctypes.c_uint),
+        ("mode", ctypes.c_ushort),
+        ("_seq", ctypes.c_ushort),
+        ("_key", ctypes.c_int),
+    ]
+
+
+class _ShmidDsDarwin(ctypes.Structure):
+    # macOS <sys/shm.h> struct shmid_ds. shm_nattch is shmatt_t = unsigned short.
+    _fields_ = [
+        ("shm_perm", _IpcPermDarwin),
+        ("shm_segsz", ctypes.c_size_t),
+        ("shm_lpid", ctypes.c_int),
+        ("shm_cpid", ctypes.c_int),
+        ("shm_nattch", ctypes.c_ushort),
+        ("shm_atime", ctypes.c_long),
+        ("shm_dtime", ctypes.c_long),
+        ("shm_ctime", ctypes.c_long),
+        ("shm_internal", ctypes.c_void_p),
+    ]
+
+
+def _shmid_ds_type():
+    """Return the platform-appropriate struct shmid_ds ctypes type."""
+    if sys.platform == 'darwin':
+        return _ShmidDsDarwin
+    return _ShmidDsLinux
+
+
 class CursorCoordinator:
     """Coordinates multiple progress viewers on one tty via pv's SysV-IPC
     row-slot protocol. Pure helpers here; syscall wiring in later methods."""
@@ -325,6 +410,87 @@ class CursorCoordinator:
     @staticmethod
     def _pad_name(name: str, width: int) -> str:
         return name.rjust(width)
+
+    def attach(self):
+        libc = _load_libc()
+        if libc is None:
+            return None
+        try:
+            tty_name = os.ttyname(self.tty_fd)
+        except OSError:
+            return None
+        try:
+            libc.shmat.restype = ctypes.c_void_p
+            libc.shmat.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+            libc.ftok.argtypes = [ctypes.c_char_p, ctypes.c_int]
+            libc.shmget.argtypes = [ctypes.c_int, ctypes.c_size_t, ctypes.c_int]
+
+            euid = os.geteuid()
+            tmpdir = self._tmpdir()
+            self.lock_path = self._lockfile_path(
+                tmpdir, os.path.basename(tty_name), euid)
+
+            # Lock the tty setup via the shared lockfile (same name pv uses).
+            self.lock_fd = open(self.lock_path, 'a+')
+            self.created_lock = True
+            fcntl.flock(self.lock_fd, fcntl.LOCK_EX)
+            try:
+                key = libc.ftok(tty_name.encode(), _FTOK_PROJ)
+                if key == -1:
+                    return None
+                # Reserve room for pv's struct AND lpv's own region
+                # (name-width slot). 4096 is ample and matches nothing pv
+                # relies on beyond the first sizeof(pv struct) bytes.
+                self.shmid = libc.shmget(key, 4096, 0o600 | IPC_CREAT)
+                if self.shmid == -1:
+                    return None
+                addr = libc.shmat(self.shmid, None, 0)
+                if ctypes.c_long(addr).value == -1:
+                    self.shmid = None
+                    return None
+                self.shm_addr = addr
+
+                buf = _shmid_ds_type()()
+                if libc.shmctl(self.shmid, IPC_STAT, ctypes.byref(buf)) != 0:
+                    return None
+                nattch = self._read_nattch(buf)
+                self.offset = self._offset_from_nattch(nattch)
+                return self.offset
+            finally:
+                fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _read_nattch(buf):
+        # buf is a _ShmidDsLinux or _ShmidDsDarwin whose shm_nattch field
+        # maps the kernel-updated attach count. Typed access = portable.
+        try:
+            return int(buf.shm_nattch)
+        except Exception:
+            return 1
+
+    def detach(self):
+        libc = _load_libc()
+        try:
+            if self.shm_addr and libc is not None:
+                libc.shmdt(ctypes.c_void_p(self.shm_addr))
+                self.shm_addr = None
+            if self.shmid is not None and libc is not None:
+                buf = _shmid_ds_type()()
+                if libc.shmctl(self.shmid, IPC_STAT, ctypes.byref(buf)) == 0:
+                    if self._read_nattch(buf) < 1:
+                        libc.shmctl(self.shmid, IPC_RMID, None)
+                self.shmid = None
+        except Exception:
+            pass
+        finally:
+            if self.lock_fd is not None:
+                try:
+                    self.lock_fd.close()
+                except Exception:
+                    pass
+                self.lock_fd = None
 
 
 def count_lines_in_file(filepath: str) -> Optional[int]:

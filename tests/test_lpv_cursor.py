@@ -33,3 +33,42 @@ class TestCursorHelpers:
     def test_pad_name(self):
         assert lpv.CursorCoordinator._pad_name("output", 6) == "output"
         assert lpv.CursorCoordinator._pad_name("in", 6) == "    in"
+
+
+from unittest.mock import patch, MagicMock
+
+
+class TestCursorAttach:
+    def test_attach_returns_none_when_no_libc(self):
+        c = lpv.CursorCoordinator(tty_fd=2)
+        with patch.object(lpv, '_load_libc', return_value=None):
+            assert c.attach() is None
+
+    def test_attach_returns_none_on_shmget_failure(self):
+        c = lpv.CursorCoordinator(tty_fd=2)
+        fake = MagicMock()
+        fake.shmget.return_value = -1  # failure
+        with patch.object(lpv, '_load_libc', return_value=fake), \
+             patch('os.ttyname', return_value='/dev/pts/3'), \
+             patch('os.geteuid', return_value=1000), \
+             patch('fcntl.flock'), \
+             patch('builtins.open', MagicMock()):
+            assert c.attach() is None
+
+    def test_detach_is_safe_when_not_attached(self):
+        c = lpv.CursorCoordinator(tty_fd=2)
+        c.detach()  # must not raise
+
+    def test_shmid_ds_type_selects_by_platform(self):
+        with patch.object(lpv.sys, 'platform', 'darwin'):
+            assert lpv._shmid_ds_type() is lpv._ShmidDsDarwin
+        with patch.object(lpv.sys, 'platform', 'linux'):
+            assert lpv._shmid_ds_type() is lpv._ShmidDsLinux
+
+    def test_read_nattch_reads_typed_field(self):
+        buf = lpv._ShmidDsLinux()
+        buf.shm_nattch = 3
+        assert lpv.CursorCoordinator._read_nattch(buf) == 3
+        dbuf = lpv._ShmidDsDarwin()
+        dbuf.shm_nattch = 2
+        assert lpv.CursorCoordinator._read_nattch(dbuf) == 2
