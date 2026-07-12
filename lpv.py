@@ -6,9 +6,12 @@ A pipe viewer that counts lines instead of bytes.
 
 import sys
 import os
+import re
 import argparse
 import time
 import signal
+import ctypes
+import fcntl
 from typing import Optional, BinaryIO
 
 
@@ -23,12 +26,20 @@ class ProgressDisplay:
     SHOW_CURSOR = '\033[?25h'
 
     def __init__(self, total_lines: Optional[int], interval: float,
-                 numeric: bool, name: Optional[str], quiet: bool, width: Optional[int]):
+                 numeric: bool, name: Optional[str], quiet: bool, width: Optional[int],
+                 coordinator=None):
         self.total_lines = total_lines
         self.interval = interval
         self.numeric = numeric
         self.name = name
+        self._display_name = self.name
         self.quiet = quiet
+        self.coordinator = coordinator
+        # Cached shared name width (published once via the coordinator in
+        # show_initial()); avoids re-scanning/re-writing the shm name slot on
+        # every update() tick. Best-effort: a later instance widening the max
+        # after we cache won't retroactively re-pad this instance.
+        self._cached_name_width = None
         self.width = width or self._get_terminal_width()
         self.lines_processed = 0
         self.bytes_processed = 0
@@ -136,7 +147,7 @@ class ProgressDisplay:
         rate = self._calculate_rate(elapsed)
         byte_rate = self._calculate_byte_rate(elapsed)
 
-        prefix = f"{self.name}: " if self.name else ""
+        prefix = f"{self._display_name}: " if self._display_name else ""
 
         # Build status parts with fixed-width fields using overflow-safe helpers
         lines_str = self._format_number_fixed(self.lines_processed, self.max_lines_width)
@@ -185,7 +196,7 @@ class ProgressDisplay:
         """Render progress for stream mode (unknown size)."""
         rate = self._calculate_rate(elapsed)
         byte_rate = self._calculate_byte_rate(elapsed)
-        prefix = f"{self.name}: " if self.name else ""
+        prefix = f"{self._display_name}: " if self._display_name else ""
 
         # Build the status line with proper spacing and fixed-width fields using overflow-safe helpers
         lines_str = self._format_number_fixed(self.lines_processed, 10)
@@ -233,6 +244,16 @@ class ProgressDisplay:
         self.last_update = current_time
         elapsed = current_time - self.start_time
 
+        if self.coordinator is not None and self.name:
+            w = self._cached_name_width
+            if w is None:
+                # Not yet published (update() before show_initial()); publish now.
+                w = self.coordinator.name_width(len(self.name))
+                self._cached_name_width = w
+            self._display_name = self.coordinator._pad_name(self.name, w)
+        else:
+            self._display_name = self.name
+
         if self.numeric:
             output = self._render_numeric(elapsed)
         elif self.total_lines:
@@ -243,8 +264,11 @@ class ProgressDisplay:
         # Pad output to terminal width to maintain consistent size
         # This prevents display flickering from varying digit counts
         padded_output = output.ljust(self.width)
-        sys.stderr.write(f"\r{padded_output}")
-        sys.stderr.flush()
+        if self.coordinator is not None:
+            self.coordinator.render_at(padded_output)
+        else:
+            sys.stderr.write(f"\r{padded_output}")
+            sys.stderr.flush()
 
     def increment(self, byte_count: int = 0) -> None:
         """Increment line counter and add bytes."""
@@ -257,6 +281,9 @@ class ProgressDisplay:
             return
 
         self.update(force=True)
+        if self.coordinator is not None:
+            self.coordinator.detach()
+            self.coordinator = None
         # Show cursor again and move to new line
         sys.stderr.write(f"{self.SHOW_CURSOR}\n")
         sys.stderr.flush()
@@ -273,6 +300,15 @@ class ProgressDisplay:
         # Show initial state with zero values
         elapsed = 0.0
 
+        if self.coordinator is not None and self.name:
+            # Publish this instance's name width to shm once; cache the shared
+            # max for all subsequent update() ticks.
+            w = self.coordinator.name_width(len(self.name))
+            self._cached_name_width = w
+            self._display_name = self.coordinator._pad_name(self.name, w)
+        else:
+            self._display_name = self.name
+
         if self.numeric:
             output = self._render_numeric(elapsed)
         elif self.total_lines:
@@ -282,9 +318,373 @@ class ProgressDisplay:
 
         # Pad output to terminal width
         padded_output = output.ljust(self.width)
-        sys.stderr.write(f"\r{padded_output}")
-        sys.stderr.flush()
+        if self.coordinator is not None:
+            self.coordinator.render_at(padded_output)
+        else:
+            sys.stderr.write(f"\r{padded_output}")
+            sys.stderr.flush()
         self.last_update = time.time()
+
+
+IPC_CREAT = 0o1000
+IPC_STAT = 2
+IPC_RMID = 0
+_FTOK_PROJ = ord('p')
+
+# Per-read timeout (seconds) for the \033[6n cursor-position (CPR) query.
+# A silent terminal (some multiplexers, dumb/redirected ttys that still report
+# isatty) would otherwise block os.read forever; guard each read with this.
+_CPR_TIMEOUT = 0.25
+
+
+def _load_libc():
+    """Return a ctypes handle to libc (glibc on Linux, libSystem on macOS)."""
+    try:
+        import ctypes.util
+        name = ctypes.util.find_library('c') or 'libc.so.6'
+        return ctypes.CDLL(name, use_errno=True)
+    except Exception:
+        return None
+
+
+class _IpcPermLinux(ctypes.Structure):
+    _fields_ = [
+        ("__key", ctypes.c_int),
+        ("uid", ctypes.c_uint),
+        ("gid", ctypes.c_uint),
+        ("cuid", ctypes.c_uint),
+        ("cgid", ctypes.c_uint),
+        ("mode", ctypes.c_ushort),
+        ("__pad1", ctypes.c_ushort),
+        ("__seq", ctypes.c_ushort),
+        ("__pad2", ctypes.c_ushort),
+        ("__glibc1", ctypes.c_ulong),
+        ("__glibc2", ctypes.c_ulong),
+    ]
+
+
+class _ShmidDsLinux(ctypes.Structure):
+    # Linux x86_64 glibc struct shmid_ds. shm_nattch is shmatt_t (unsigned long).
+    _fields_ = [
+        ("shm_perm", _IpcPermLinux),
+        ("shm_segsz", ctypes.c_size_t),
+        ("shm_atime", ctypes.c_long),
+        ("shm_dtime", ctypes.c_long),
+        ("shm_ctime", ctypes.c_long),
+        ("shm_cpid", ctypes.c_int),
+        ("shm_lpid", ctypes.c_int),
+        ("shm_nattch", ctypes.c_ulong),
+        ("__unused1", ctypes.c_ulong),
+        ("__unused2", ctypes.c_ulong),
+    ]
+
+
+class _IpcPermDarwin(ctypes.Structure):
+    # macOS <sys/ipc.h> struct ipc_perm (uid_t/gid_t are uint32, mode is mode_t=uint16)
+    _fields_ = [
+        ("uid", ctypes.c_uint),
+        ("gid", ctypes.c_uint),
+        ("cuid", ctypes.c_uint),
+        ("cgid", ctypes.c_uint),
+        ("mode", ctypes.c_ushort),
+        ("_seq", ctypes.c_ushort),
+        ("_key", ctypes.c_int),
+    ]
+
+
+class _ShmidDsDarwin(ctypes.Structure):
+    # macOS <sys/shm.h> struct shmid_ds. shm_nattch is shmatt_t = unsigned short.
+    _fields_ = [
+        ("shm_perm", _IpcPermDarwin),
+        ("shm_segsz", ctypes.c_size_t),
+        ("shm_lpid", ctypes.c_int),
+        ("shm_cpid", ctypes.c_int),
+        ("shm_nattch", ctypes.c_ushort),
+        ("shm_atime", ctypes.c_long),
+        ("shm_dtime", ctypes.c_long),
+        ("shm_ctime", ctypes.c_long),
+        ("shm_internal", ctypes.c_void_p),
+    ]
+
+
+def _shmid_ds_type():
+    """Return the platform-appropriate struct shmid_ds ctypes type."""
+    if sys.platform == 'darwin':
+        return _ShmidDsDarwin
+    return _ShmidDsLinux
+
+
+class CursorCoordinator:
+    """Coordinates multiple progress viewers on one tty via pv's SysV-IPC
+    row-slot protocol. Pure helpers here; syscall wiring in later methods."""
+
+    _CPR_RE = re.compile(rb'\033\[(\d+);\d+R')
+
+    _LPV_REGION = 2048   # offset into segment for lpv's private slot table
+    _MAX_SLOTS = 64
+    # Shared anchor row stored as a 4-byte little-endian int at a fixed offset
+    # clear of the name-slot table (2048..2111). The first attacher (offset 0)
+    # writes it under the setup flock; later attachers read it.
+    _ANCHOR_OFFSET = _LPV_REGION + 128   # 2176..2179, well within the 4096 seg
+
+    def __init__(self, tty_fd: int):
+        self.tty_fd = tty_fd
+        self.shmid = None
+        self.shm_addr = None
+        self.offset = 0
+        self.anchor = None
+        self.lock_fd = None
+        self.lock_path = None
+        self.created_lock = False
+
+    @staticmethod
+    def _tmpdir() -> str:
+        return os.environ.get('TMPDIR') or os.environ.get('TMP') or '/tmp'
+
+    @staticmethod
+    def _lockfile_path(tmpdir: str, tty_basename: str, euid: int) -> str:
+        safe = tty_basename.replace('/', '_')
+        return f"{tmpdir}/pv-{safe}-{euid}.lock"
+
+    @staticmethod
+    def _offset_from_nattch(nattch: int) -> int:
+        return max(0, nattch - 1)
+
+    @classmethod
+    def _parse_cpr(cls, data: bytes) -> Optional[int]:
+        m = cls._CPR_RE.search(data)
+        return int(m.group(1)) if m else None
+
+    @staticmethod
+    def _pad_name(name: str, width: int) -> str:
+        return name.rjust(width)
+
+    def name_width(self, local_len: int) -> int:
+        if self.shm_addr is None:
+            return local_len
+        try:
+            idx = min(self.offset, self._MAX_SLOTS - 1)
+            table = (ctypes.c_ubyte * self._MAX_SLOTS).from_address(
+                self.shm_addr + self._LPV_REGION)
+            table[idx] = min(local_len, 255)
+            return max(local_len, max(table))
+        except Exception:
+            return local_len
+
+    def _write_shared_anchor(self, row: int) -> None:
+        """Store the shared anchor row in shm for later attachers to read."""
+        if self.shm_addr is None:
+            return
+        try:
+            cell = ctypes.c_int32.from_address(self.shm_addr + self._ANCHOR_OFFSET)
+            cell.value = int(row)
+        except Exception:
+            pass
+
+    def _read_shared_anchor(self) -> Optional[int]:
+        """Read the shared anchor row from shm; None if unset/unavailable."""
+        if self.shm_addr is None:
+            return None
+        try:
+            cell = ctypes.c_int32.from_address(self.shm_addr + self._ANCHOR_OFFSET)
+            val = int(cell.value)
+            return val if val > 0 else None
+        except Exception:
+            return None
+
+    def establish_anchor(self) -> Optional[int]:
+        """Resolve the anchor row, sharing it across instances via shm.
+
+        Offset 0 (first attacher): query the terminal (\\033[6n) and publish
+        the result. Offset > 0: read the shared anchor written by the first
+        attacher; fall back to its own query only if the shared value is
+        missing (e.g. the first instance's query failed).
+        """
+        if self.offset == 0:
+            row = self.resolve_anchor()
+            if row is not None:
+                self._write_shared_anchor(row)
+                self.anchor = row
+            return self.anchor
+        shared = self._read_shared_anchor()
+        if shared is not None:
+            self.anchor = shared
+            return self.anchor
+        # Race/fallback: first instance hasn't published (or its query failed).
+        return self.resolve_anchor()
+
+    @staticmethod
+    def _set_prototypes(libc):
+        """Set complete ctypes prototypes for every libc call we make.
+
+        Called from both attach() and detach() (each reloads libc via
+        _load_libc()) so the two paths stay symmetric.
+        """
+        libc.shmat.restype = ctypes.c_void_p
+        libc.shmat.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+        libc.ftok.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        libc.ftok.restype = ctypes.c_int
+        libc.shmget.argtypes = [ctypes.c_int, ctypes.c_size_t, ctypes.c_int]
+        libc.shmget.restype = ctypes.c_int
+        libc.shmctl.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        libc.shmctl.restype = ctypes.c_int
+        libc.shmdt.argtypes = [ctypes.c_void_p]
+        libc.shmdt.restype = ctypes.c_int
+
+    def attach(self):
+        libc = _load_libc()
+        if libc is None:
+            return None
+        try:
+            tty_name = os.ttyname(self.tty_fd)
+        except OSError:
+            return None
+        try:
+            self._set_prototypes(libc)
+
+            euid = os.geteuid()
+            tmpdir = self._tmpdir()
+            self.lock_path = self._lockfile_path(
+                tmpdir, os.path.basename(tty_name), euid)
+
+            # Lock the tty setup via the shared lockfile (same name pv uses).
+            self.lock_fd = open(self.lock_path, 'a+')
+            self.created_lock = True
+            fcntl.flock(self.lock_fd, fcntl.LOCK_EX)
+            try:
+                key = libc.ftok(tty_name.encode(), _FTOK_PROJ)
+                if key == -1:
+                    return None
+                # Reserve room for pv's struct AND lpv's own region
+                # (name-width slot). 4096 is ample and matches nothing pv
+                # relies on beyond the first sizeof(pv struct) bytes.
+                self.shmid = libc.shmget(key, 4096, 0o600 | IPC_CREAT)
+                if self.shmid == -1:
+                    return None
+                addr = libc.shmat(self.shmid, None, 0)
+                if ctypes.c_long(addr).value == -1:
+                    self.shmid = None
+                    return None
+                self.shm_addr = addr
+
+                buf = _shmid_ds_type()()
+                if libc.shmctl(self.shmid, IPC_STAT, ctypes.byref(buf)) != 0:
+                    return None
+                nattch = self._read_nattch(buf)
+                self.offset = self._offset_from_nattch(nattch)
+                # Establish the shared anchor while still holding the flock so
+                # that a later instance (which can only attach after this lock
+                # is released, since attach() is serialized by the same lock)
+                # will always observe a populated anchor. Only offset 0 does
+                # the \033[6n query + publish here; offset>0 reads afterward.
+                if self.offset == 0:
+                    row = self.resolve_anchor()
+                    if row is not None:
+                        self._write_shared_anchor(row)
+                        self.anchor = row
+                return self.offset
+            finally:
+                fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _read_nattch(buf):
+        # buf is a _ShmidDsLinux or _ShmidDsDarwin whose shm_nattch field
+        # maps the kernel-updated attach count. Typed access = portable.
+        try:
+            return int(buf.shm_nattch)
+        except Exception:
+            return 1
+
+    def detach(self):
+        # Restore the terminal cursor first, independent of shm cleanup, so
+        # that this (atexit-registered, idempotent) path un-hides the cursor
+        # on KeyboardInterrupt / normal exit even if shm teardown fails.
+        try:
+            sys.stderr.write('\033[?25h')
+            sys.stderr.flush()
+        except Exception:
+            pass
+        libc = _load_libc()
+        if libc is not None:
+            self._set_prototypes(libc)
+        try:
+            if self.shm_addr and libc is not None:
+                libc.shmdt(ctypes.c_void_p(self.shm_addr))
+                self.shm_addr = None
+            if self.shmid is not None and libc is not None:
+                buf = _shmid_ds_type()()
+                if libc.shmctl(self.shmid, IPC_STAT, ctypes.byref(buf)) == 0:
+                    if self._read_nattch(buf) < 1:
+                        libc.shmctl(self.shmid, IPC_RMID, None)
+                self.shmid = None
+        except Exception:
+            pass
+        finally:
+            if self.lock_fd is not None:
+                try:
+                    self.lock_fd.close()
+                except Exception:
+                    pass
+                self.lock_fd = None
+                if self.created_lock and self.lock_path:
+                    try:
+                        os.remove(self.lock_path)
+                    except Exception:
+                        pass
+                    self.created_lock = False
+
+    def resolve_anchor(self) -> Optional[int]:
+        import termios, tty, select
+        try:
+            old = termios.tcgetattr(self.tty_fd)
+        except Exception:
+            return None
+        try:
+            tty.setraw(self.tty_fd)
+            os.write(self.tty_fd, b'\033[6n')
+            data = b''
+            # Total-time bound so repeated partial replies can't loop forever.
+            deadline = time.monotonic() + 4 * _CPR_TIMEOUT
+            while b'R' not in data and len(data) < 32:
+                if time.monotonic() >= deadline:
+                    break
+                r, _, _ = select.select([self.tty_fd], [], [], _CPR_TIMEOUT)
+                if not r:
+                    break  # terminal did not reply in time -> give up
+                ch = os.read(self.tty_fd, 1)
+                if not ch:
+                    break
+                data += ch
+        except Exception:
+            data = b''
+        finally:
+            try:
+                termios.tcsetattr(self.tty_fd, termios.TCSANOW, old)
+            except Exception:
+                pass
+        self.anchor = self._parse_cpr(data)
+        return self.anchor
+
+    def render_at(self, text: str) -> None:
+        if self.anchor is None:
+            return
+        y = self.anchor + self.offset
+        seq = f"\033[s\033[{y};1H{text}\033[u"
+        try:
+            if self.lock_fd is not None:
+                fcntl.flock(self.lock_fd, fcntl.LOCK_EX)
+            sys.stderr.write(seq)
+            sys.stderr.flush()
+        except Exception:
+            pass
+        finally:
+            if self.lock_fd is not None:
+                try:
+                    fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
+                except Exception:
+                    pass
 
 
 def count_lines_in_file(filepath: str) -> Optional[int]:
@@ -367,6 +767,9 @@ Examples:
                         help='No progress display')
     parser.add_argument('-w', '--width', type=int, metavar='WIDTH',
                         help='Terminal width override')
+    parser.add_argument('-c', '--cursor', action='store_true',
+                        help='Use cursor positioning so multiple viewers '
+                             '(incl. pv -c) stack on separate terminal rows')
     parser.add_argument('-V', '--version', action='version',
                         version=f'%(prog)s {__version__}')
 
@@ -394,11 +797,53 @@ Examples:
         width=args.width
     )
 
+    coordinator = None
+    if args.cursor and sys.stderr.isatty() and not args.quiet:
+        cand = CursorCoordinator(sys.stderr.fileno())
+        # attach() establishes the shared anchor for offset 0 (under the setup
+        # flock). For offset>0, read the anchor the first instance published.
+        if cand.attach() is not None:
+            if cand.anchor is None and cand.offset > 0:
+                cand.establish_anchor()
+            if cand.anchor is not None:
+                coordinator = cand
+                progress.coordinator = coordinator
+                import atexit
+                atexit.register(coordinator.detach)
+            else:
+                # Could not establish an anchor -> fall back to plain mode.
+                cand.detach()
+
     # Show initial state before data arrives
     progress.show_initial()
 
     # Handle SIGPIPE gracefully
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+
+    # In cursor mode the terminal cursor is hidden; atexit does NOT run on
+    # SIG_DFL signal death, so install handlers that restore the cursor and
+    # release shm before dying. Only installed when a coordinator is active,
+    # so the plain path (including plain SIGPIPE = SIG_DFL) is unchanged.
+    if coordinator is not None:
+        def _cursor_signal_handler(signum, frame):
+            try:
+                sys.stderr.write(ProgressDisplay.SHOW_CURSOR)
+                sys.stderr.flush()
+            except Exception:
+                pass
+            try:
+                coordinator.detach()
+            except Exception:
+                pass
+            # Restore default disposition and re-raise so exit status/behavior
+            # matches the signal (does not hang).
+            try:
+                signal.signal(signum, signal.SIG_DFL)
+                os.kill(os.getpid(), signum)
+            except Exception:
+                os._exit(128 + signum)
+        signal.signal(signal.SIGTERM, _cursor_signal_handler)
+        signal.signal(signal.SIGPIPE, _cursor_signal_handler)
 
     try:
         if args.files:

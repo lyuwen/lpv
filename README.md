@@ -55,6 +55,8 @@ lpv -q file.txt
 -i, --interval SEC  Update interval in seconds (default: 0.1)
 -n, --numeric       Output percentages numerically (for scripting)
 -N, --name NAME     Prefix output with NAME
+-c, --cursor        Use cursor positioning so multiple viewers stack on
+                    separate terminal rows (interoperates with `pv -c`)
 -q, --quiet         No progress display (just passthrough)
 -w, --width WIDTH   Terminal width override
 -h, --help          Show help
@@ -84,6 +86,20 @@ cat data.txt | lpv -s $LINES | process_data.sh
 # Named progress for clarity
 lpv -N "input" data.csv | process.py | lpv -N "output" > results.csv
 ```
+
+### Multiple viewers on separate rows
+
+```bash
+# Two lpv instances, each on its own line:
+lpv -c -N input data.jsonl | jq -c 'select(.value <= 1)' | lpv -c -N output > out.jsonl
+
+# Interoperates with pv -c in the same pipeline:
+pv -c -N input data.jsonl | jq -c 'select(.value <= 1)' | lpv -c -N output > out.jsonl
+```
+
+Requires a terminal (POSIX; Linux and macOS). Falls back to single-line
+mode when stderr is not a tty. Name (`-N`) columns align across lpv
+instances; alignment with `pv`'s own names is best-effort.
 
 ### Scripting
 
